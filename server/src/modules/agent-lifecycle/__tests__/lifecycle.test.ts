@@ -19,7 +19,7 @@ import { errorHandler } from "../../../middleware/error-handler.js";
 import { createLifecycleDriver } from "../../../services/agent-lifecycle-driver.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { agents, approvals, caseAccessSources, caseHandoffs, cases, costEvents, financeEvents, projects, issues, heartbeatRuns, nativeRunFinalizations, budgetPolicies, environmentLeases, environments, agentApiKeys, activityLog, agentConfigRevisions, userCompanyPreferences, companies, companyMemberships, principalPermissionGrants, plugins, pluginCompanySettings, applyPendingMigrations, closeRegisteredClients, createDb, type Db } from "@paperclipai/db";
+import { agents, approvals, caseAccessSources, caseHandoffs, cases, costEvents, financeEvents, projects, issues, issueThreadInteractions, heartbeatRuns, nativeRunFinalizations, budgetPolicies, environmentLeases, environments, agentApiKeys, activityLog, agentConfigRevisions, userCompanyPreferences, companies, companyMemberships, principalPermissionGrants, plugins, pluginCompanySettings, applyPendingMigrations, closeRegisteredClients, createDb, type Db } from "@paperclipai/db";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
 import { createAgentLifecycle, configureAgentLifecycle, startAgentLifecycle } from "../../../services/agent-lifecycle.js";
@@ -664,6 +664,28 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         conversationAgentId: null,
       }),
     ]));
+  });
+
+  it.each(["createdByAgentId", "resolvedByAgentId"] as const)("purges an agent referenced as %s on a thread interaction and keeps the interaction", async column => {
+    const agentId = randomUUID(), otherAgentId = randomUUID();
+    await db.insert(agents).values([agentId, otherAgentId].map(id => ({ id, companyId,
+      name: "Interaction agent", status: "terminated", lifecycleState: "terminated" as const })));
+    const [issue] = await db.insert(issues).values({ companyId, title: "Thread task", status: "todo" }).returning();
+    const payload = { version: 1 as const, questions: [{ id: "q1", prompt: "Which option?", selectionMode: "single" as const,
+      options: [{ id: "a", label: "A" }] }] };
+    const [deleted, unrelated] = await db.insert(issueThreadInteractions).values([agentId, otherAgentId].map(id => ({
+      companyId, issueId: issue!.id, kind: "ask_user_questions", status: "answered", payload,
+      createdByAgentId: column === "createdByAgentId" ? id : null,
+      resolvedByAgentId: column === "resolvedByAgentId" ? id : null,
+    }))).returning();
+
+    expect(await createAgentLifecycle(db).purgeAgent(agentId)).toMatchObject({ id: agentId });
+
+    expect(await db.select().from(agents).where(eq(agents.id, agentId))).toHaveLength(0);
+    expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, deleted!.id)))
+      .toMatchObject([{ id: deleted!.id, status: "answered", [column]: null }]);
+    expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, unrelated!.id)))
+      .toMatchObject([{ id: unrelated!.id, [column]: otherAgentId }]);
   });
 
   it("rejects individual deletion before cleanup and rolls back failed cleanup", async () => {
